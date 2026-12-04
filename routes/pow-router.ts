@@ -5,6 +5,7 @@ import NoSql from '../service/util/nosql'
 
 import Pow from '../service/pow-service'
 import config from '../service/util/config-parser'
+import AccessGuard, { SESSION_COOKIE_KEY } from '../service/controllers/access-guard'
 
 const router = new Router()
 const pow = new Pow()
@@ -12,6 +13,7 @@ const pow = new Pow()
 router.prefix('/pow')
 
 const nosql: NoSql = NoSql.getInstance()
+const accessGuard = AccessGuard.getInstance()
 
 router.get('/', async (ctx: Koa.ParameterizedContext) => {
   const { prefix } = pow.getProblem()
@@ -37,7 +39,10 @@ router.post('/', async (ctx: Koa.ParameterizedContext) => {
       moment().diff(moment(ctx.session.assigned), 'milliseconds')
     )
     await nosql.incr(`stats:prob_solved`)
-    ctx.session.authorized = true
+    const sid = ctx.cookies.get(SESSION_COOKIE_KEY) as string | undefined
+    // Persist the authorization in the session and in the shared store so
+    // every instance and the unified guard observe the same grant.
+    await accessGuard.grantSession(sid, ctx.session)
     ctx.status = 200
   } else {
     await Object.assign(ctx.session, {

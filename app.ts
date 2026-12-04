@@ -11,12 +11,13 @@ import config from './service/util/config-parser'
 import powRouter from './routes/pow-router'
 import testRouter from './routes/test-router'
 import { controller } from './service/controller-service'
+import { SESSION_COOKIE_KEY } from './service/controllers/access-guard'
 import Client from './service/util/socket'
 
 app.keys = [config.session_key]
 app.use(
   session({
-    key: 'pow-shield',
+    key: SESSION_COOKIE_KEY,
     cookie: {
       maxAge: 86400000,
       overwrite: true,
