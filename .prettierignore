@@ -1,0 +1,12 @@
+# Ignore artifacts:
+build
+dist
+coverage
+*.md
+*.gen.ts
+pnpm-lock.yaml
+**/test-results/
+**/playwright-report/
+**/blob-report/
+**/src-tauri/target
+**/src-tauri/gen

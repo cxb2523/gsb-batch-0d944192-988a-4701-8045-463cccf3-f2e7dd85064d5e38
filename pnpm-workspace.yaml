@@ -1,0 +1,96 @@
+packages:
+  - 'packages/*'
+
+# --- Supply-chain / install security (pnpm 11+) ---
+# Delay installing freshly published versions so malicious releases can be yanked.
+# https://pnpm.io/settings#minimumreleaseage
+minimumReleaseAge: 1440 # 1 day
+minimumReleaseAgeExclude:
+  - '@crypt.fyi/*'
+  - nanoid@3.3.17
+  - '@playwright/test'
+
+# Block transitive git/http/file/link/portal dependencies from external packages.
+blockExoticSubdeps: true
+
+# Reject trust-level downgrades on recently published versions.
+trustPolicy: no-downgrade
+# Older packages often predate trusted-publisher metadata; ignore after 30 days.
+trustPolicyIgnoreAfter: 43200
+
+# Lifecycle scripts are denied unless explicitly allowed below.
+strictDepBuilds: true
+allowBuilds:
+  esbuild: true
+  '@swc/core': true
+  unrs-resolver: true
+  msgpackr-extract: true
+  protobufjs: true
+  spawn-sync: true
+
+# Keep peer dependency resolution strict.
+strictPeerDependencies: true
+autoInstallPeers: false
+
+# Verify deps before script runs in local/CI.
+verifyDepsBeforeRun: install
+
+# Pin newly added dependencies to exact versions (no ^/~).
+savePrefix: ''
+
+# Fail when Node/pnpm engines don't match.
+engineStrict: true
+
+# Prefer the committed lockfile; CI also passes --frozen-lockfile.
+preferFrozenLockfile: true
+lockfile: true
+
+# Security-related version pins (migrated from Yarn resolutions).
+# Keep these aligned with Dependabot patched versions for transitive deps.
+overrides:
+  esbuild: 0.25.0
+  tmp: 0.2.7
+  '@babel/runtime': ^7.28.3
+  shell-quote: 1.12.0
+  vite: 8.3.5
+  # propagator-jaeger@>=2.9.0 depends on matching @opentelemetry/core
+  '@opentelemetry/core': 2.12.0
+  '@opentelemetry/propagator-jaeger': 2.12.0
+  '@babel/core': 7.29.6
+  adm-zip: 0.6.1
+  # node-notifier / web-ext-run still declare uuid@8; CJS named exports remain compatible
+  uuid: 11.1.1
+  # Selective overrides for vulnerable ranges previously pinned under Yarn.
+  # GHSA-3g3m-2fjr-6pw4 (AbortSignal cancellation bypass) + earlier selective glob pins; only 14.0.2+ is patched
+  glob@>=9.0.0 <14.0.2: ^14.0.2
+  'undici@>=6.25.0 <6.27.0': 6.27.0
+  # Prefer exact patched majors; range overrides below catch other semver shapes.
+  'js-yaml@3': 3.15.2
+  'js-yaml@4': 4.3.2
+  # GHSA-mh99-v99m-4gvg / GHSA-rgw5-rvv9-x895 (brace-expansion DoS) + quadratic `{a},b}` / parseCommaParts recursion
+  brace-expansion@<1.1.21: ^1.1.21
+  brace-expansion@>=2.0.0 <2.1.7: ^2.1.7
+  brace-expansion@>=4.0.0 <5.0.10: ^5.0.10
+  # GHSA-7p8r-x3mc-p8w7 + later host confusion / SSRF / scheme spoofing fixes
+  fast-uri@>=3.0.0 <3.1.9: ^3.1.9
+  fast-uri@>=4.0.0 <4.2.3: ^4.2.3
+  # GHSA-5p4m-2wfm-xmqj (js-yaml !!omap DoS) — covers non-major selectors too
+  # 3.15.2 / 4.3.2 also bound CPU for empty merge sources
+  js-yaml@>=3.0.0 <3.15.2: ^3.15.2
+  js-yaml@>=4.0.0 <4.3.2: ^4.3.2
+  # GHSA-2v37-7h3g-55p8 (nanoid infinite loop on size 0)
+  nanoid@<3.3.17: ^3.3.17
+  # ts-jest -> handlebars: JS injection via property-check bypass / AST type confusion
+  handlebars@<4.7.10: ^4.7.10
+  # tailwind / postcss / magicast -> source-map-js: indexed section offset DoS
+  source-map-js@<1.2.2: ^1.2.2
+  # OTel gRPC exporters -> @grpc/grpc-js: getAuthContext unauthorized certs
+  '@grpc/grpc-js@>=1.14.0 <1.14.5': ^1.14.5
+  # GHSA-g3hv-75wg-m249 (globparts amplification DoS); only 11.0.1+ is patched
+  minimatch@>=7.0.0 <11.0.1: ^11.0.1
+  # web-ext-run -> adbkit: PEM/TLS DoS, PKCS#12 MAC forgery, basicConstraints bypass, AES-GCM tag bypass, and others fixed in 1.4.1
+  node-forge@<1.4.1: ^1.4.1
+  # @tanstack/router-core: GHSA-p6vx-979v-rg4c and fromJSON DoS / callable-invocation / script-injection fixes through 1.6.10
+  seroval@<1.6.10: ^1.6.10
+  # Released in lockstep with seroval
+  seroval-plugins@<1.6.10: ^1.6.10

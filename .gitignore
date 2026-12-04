@@ -1,0 +1,11 @@
+node_modules
+.env
+dist
+.turbo
+.pnpm-store
+redis-data
+dist.zip
+extension.zip
+**/test-results/
+**/playwright-report/
+**/blob-report/

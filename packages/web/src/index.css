@@ -1,0 +1,62 @@
+@import 'tailwindcss';
+@import '@crypt.fyi/theme/tokens.css';
+
+@config '../tailwind.config.js';
+
+.prose-link {
+  @apply text-foreground underline underline-offset-4 hover:text-muted-foreground;
+}
+
+@keyframes draw-stroke {
+  from {
+    stroke-dashoffset: 1500;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes fill-in {
+  0%,
+  60% {
+    fill-opacity: 0;
+  }
+  100% {
+    fill-opacity: 1;
+  }
+}
+
+.logo-static path {
+  stroke: currentColor;
+  fill: currentColor;
+}
+
+.logo-animate path {
+  stroke-dasharray: 1500;
+  stroke-dashoffset: 1500;
+  stroke-width: 2;
+  fill-opacity: 0;
+  stroke: currentColor;
+  fill: currentColor;
+  animation:
+    draw-stroke 2.5s ease forwards,
+    fill-in 4s ease forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .logo-animate path {
+    animation: none;
+    stroke-dashoffset: 0;
+    fill-opacity: 1;
+  }
+}
+
+[data-close-button='true'] {
+  color: var(--foreground) !important;
+  background-color: var(--popover) !important;
+  border: 1px solid var(--border);
+}
+
+[data-close-button='true']:hover {
+  background-color: var(--accent) !important;
+}
