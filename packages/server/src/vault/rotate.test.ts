@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { Redis } from 'ioredis';
 import { machine, type Vault } from '@crypt.fyi/core';
-import { createRedisVault, getVaultKey } from './redis.js';
+import { createRedisVault, getVaultKey, getFailureCountKey } from './redis.js';
 import { createTokenGenerator } from './tokens.js';
 import { createNopWebhookSender } from '../webhook.js';
 import { rotateVaultKeys, countWebhookJobsOnPreviousKeys } from './rotate.js';
@@ -66,7 +66,32 @@ describe('encryption key rotation', () => {
   it('still rejects a wrong hash on an entry written with the previous key', async () => {
     const { id } = await create(vaultWith(before), 2);
     await expect(vaultWith(rotating).get(id, 'wrong', '127.0.0.1')).rejects.toThrow();
-    expect((await stored(id)).fc).toBe(1);
+    // The configured `fc` limit remains untouched in the entry document; the
+    // accumulated failures are counted atomically in the separate counter key.
+    expect((await stored(id)).fc).toBe(2);
+    expect(await redis.get(getFailureCountKey(id))).toBe('1');
+  });
+
+  it('rotation scan skips the fc failure-counter sidecar keys', async () => {
+    const { id } = await create(vaultWith(before), 3);
+    // A wrong hash with the rotating keyring (it still loads the old key)
+    // creates the `vault:fa:<id>` counter next to the entry.
+    await expect(vaultWith(rotating).get(id, 'wrong', '127.0.0.1')).rejects.toThrow();
+    expect(await redis.get(getFailureCountKey(id))).toBe('1');
+
+    const report = await rotateVaultKeys({ redis, keyring: rotating });
+
+    // The sidecar counter matches `vault:*` but is not an entry: exactly the
+    // one entry is scanned and rewrapped.
+    expect(report.scanned).toBe(1);
+    expect(report.rewrapped).toBe(1);
+    expect(report.unreadable).toBe(0);
+    expect(await redis.get(getFailureCountKey(id))).toBe('1');
+
+    // The rewrapped entry stays readable with the correct hash and the live
+    // failure counter is untouched by rotation.
+    await expect(vaultWith(rotating).get(id, 'abc123', '127.0.0.1')).resolves.toBeDefined();
+    expect(await redis.get(getFailureCountKey(id))).toBe('1');
   });
 
   it('writes new entries with the primary key', async () => {

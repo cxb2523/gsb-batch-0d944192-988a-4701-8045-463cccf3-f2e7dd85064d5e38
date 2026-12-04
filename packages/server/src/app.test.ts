@@ -4,12 +4,12 @@ import { config as baseConfig, trustProxySchema } from './config.js';
 import type { Config } from './config.js';
 import type { AddressInfo } from 'node:net';
 import { pino } from 'pino';
-import { createRedisVault } from './vault/redis.js';
+import { createRedisVault, getFailureCountKey, getVaultKey } from './vault/redis.js';
 import { createTokenGenerator } from './vault/tokens.js';
 import { createNopWebhookSender, type Message } from './webhook.js';
 import { Redis } from 'ioredis';
 import { Client } from 'undici';
-import { machine, type CreateVaultRequest } from '@crypt.fyi/core';
+import { deriveVerificationHash, machine, type CreateVaultRequest } from '@crypt.fyi/core';
 
 const initAppTest = async (overrides: Partial<Config> = {}) => {
   const config = {
@@ -653,7 +653,10 @@ describe('app', () => {
 
       await expect(rotated.get(id, 'abc123', '127.0.0.1')).rejects.toThrow();
 
+      // The keyring failure is an internal error raised before the atomic count
+      // path: the limit stays configured and no failure counter is created.
       expect((await stored(id)).fc).toBe(1);
+      expect(await testContext.redis.get(getFailureCountKey(id))).toBeNull();
       expect((await read(id, 'abc123')).statusCode).toBe(200);
     });
   });
@@ -751,5 +754,312 @@ describe('app', () => {
     } finally {
       await Promise.all(clients.map((c) => c.close()));
     }
+  });
+
+  describe('failed attempt counting (fc)', () => {
+    const m = { encryption: { algorithm: 'aes-256-gcm' as const } };
+
+    const createEntry = async (body: Partial<CreateVaultRequest> = {}) => {
+      const response = await testContext.client.request({
+        method: 'POST',
+        path: '/vault',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          c: 'secret-content',
+          b: false,
+          h: 'abc123',
+          ttl: 60_000,
+          fc: 3,
+          m,
+          ...body,
+        } satisfies CreateVaultRequest),
+      });
+      expect(response.statusCode).toBe(201);
+      return (await response.body.json()) as { id: string; dt: string };
+    };
+
+    const read = (id: string, h: string) =>
+      testContext.client.request({
+        method: 'GET',
+        path: `/vault/${id}?h=${encodeURIComponent(h)}`,
+      });
+
+    const storedEntry = async (id: string) =>
+      JSON.parse((await testContext.redis.get(getVaultKey(id))) ?? '{}') as Record<string, unknown>;
+
+    const failureCount = (id: string) => testContext.redis.get(getFailureCountKey(id));
+
+    it('increments the counter on mismatch without consuming rc or resetting TTL', async () => {
+      const initialTTL = 30_000;
+      const { id } = await createEntry({ fc: 4, rc: 3, ttl: initialTTL });
+      const createdAt = Date.now();
+
+      expect((await storedEntry(id)).fc).toBe(4);
+      expect((await storedEntry(id)).rc).toBe(3);
+
+      const ttlAtCreate = await testContext.redis.pttl(getVaultKey(id));
+      expect(ttlAtCreate).toBeGreaterThan(initialTTL - 250);
+      expect(ttlAtCreate).toBeLessThanOrEqual(initialTTL);
+
+      // Advance wall-clock so a TTL reset on the failed request would be visible.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+      const wrong = await read(id, 'wrong-password');
+      expect(wrong.statusCode).toBe(400);
+
+      // One mismatch is exactly one atomic increment; the configured `fc` limit
+      // and the remaining `rc` in the entry document are not mutated.
+      expect(await failureCount(id)).toBe('1');
+      expect((await storedEntry(id)).fc).toBe(4);
+      expect((await storedEntry(id)).rc).toBe(3);
+
+      const ttlAfterFailure = await testContext.redis.pttl(getVaultKey(id));
+      const elapsedMs = Date.now() - createdAt;
+      // The entry key is never rewritten by the failure path, so its TTL keeps
+      // draining (same clock for both pttl readings) and tracks wall time rather
+      // than being restored to the original TTL.
+      expect(ttlAfterFailure).toBeGreaterThan(0);
+      expect(ttlAfterFailure).toBeLessThan(ttlAtCreate);
+      expect(ttlAfterFailure).toBeLessThan(initialTTL - 500);
+      expect(Math.abs(ttlAfterFailure - (initialTTL - elapsedMs))).toBeLessThan(3_000);
+
+      // The entry is still readable with the correct hash; the successful read
+      // consumes exactly one read count (rc 3 -> 2), proving the failed attempt
+      // did not spend a read.
+      const ok = await read(id, 'abc123');
+      expect(ok.statusCode).toBe(200);
+      expect((await ok.body.json()) as Record<string, unknown>).toMatchObject({
+        c: 'secret-content',
+      });
+      expect((await storedEntry(id)).rc).toBe(2);
+    });
+
+    it('deletes the entry after fc consecutive mismatches and returns 404 afterwards', async () => {
+      const { id } = await createEntry({ fc: 3 });
+
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const response = await read(id, 'definitely-wrong');
+        // The fc-th mismatch is itself a rejected password (400); only the
+        // requests arriving after the atomic burn see a missing entry (404).
+        expect(response.statusCode).toBe(400);
+        if (attempt < 3) {
+          expect(await failureCount(id)).toBe(String(attempt));
+          expect(await testContext.redis.exists(getVaultKey(id))).toBe(1);
+        }
+      }
+
+      expect(await testContext.redis.exists(getVaultKey(id))).toBe(0);
+      expect(await failureCount(id)).toBeNull();
+      expect(await storedEntry(id)).toEqual({});
+
+      expect((await read(id, 'abc123')).statusCode).toBe(404);
+      expect((await read(id, 'definitely-wrong')).statusCode).toBe(404);
+      const head = await testContext.client.request({ method: 'HEAD', path: `/vault/${id}` });
+      expect(head.statusCode).toBe(404);
+    });
+
+    it('counts concurrent mismatches without loss and fires the burn webhook once', async () => {
+      const redis = new Redis();
+      const messages: Message[] = [];
+      const sender = {
+        send: async (message: Message) => {
+          messages.push(message);
+        },
+      };
+      const vault = createRedisVault(
+        redis,
+        createTokenGenerator({ vaultEntryIdentifierLength: 20, vaultEntryDeleteTokenLength: 20 }),
+        sender,
+        machine.createKeyring('foobar'),
+      );
+      const app = await initApp(testContext.config, {
+        logger: pino({ enabled: false }),
+        vault,
+        redis,
+      });
+      await app.fastify.listen();
+      const baseUrl = `http://localhost:${(app.fastify.server.address() as AddressInfo).port}`;
+      const admin = new Client(baseUrl);
+      const clients = Array.from({ length: 12 }, () => new Client(baseUrl));
+
+      const waitForBurn = async () => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          if (messages.some((message) => message.event === 'BURN')) return;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        throw new Error('timed out waiting for the BURN webhook');
+      };
+
+      try {
+        const created = await admin.request({
+          method: 'POST',
+          path: '/vault',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            c: 'concurrent-secret',
+            b: false,
+            h: 'abc123',
+            ttl: 60_000,
+            fc: 3,
+            m,
+            wh: {
+              u: 'https://example.com/fc-concurrent-burn',
+              n: 'fc-concurrent',
+              r: false,
+              fpk: true,
+              fip: false,
+              b: true,
+            },
+          } satisfies CreateVaultRequest),
+        });
+        expect(created.statusCode).toBe(201);
+        const { id } = (await created.body.json()) as { id: string };
+
+        const statuses = await Promise.all(
+          clients.map((client) =>
+            client
+              .request({ method: 'GET', path: `/vault/${id}?h=wrong-concurrent` })
+              .then((response) => response.statusCode),
+          ),
+        );
+
+        // Every request is either a counted mismatch (400) or hits the entry
+        // after the single atomic burn (404); none is released (200) or 500.
+        expect(statuses.every((status) => status === 400 || status === 404)).toBe(true);
+        const rejectedWith400 = statuses.filter((status) => status === 400).length;
+        expect(rejectedWith400).toBeGreaterThanOrEqual(1);
+        expect(rejectedWith400).toBeLessThanOrEqual(3);
+        expect(statuses.filter((status) => status === 404).length).toBe(12 - rejectedWith400);
+
+        await waitForBurn();
+        // Settle any hypothetical duplicate delivery before asserting.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+
+        const burnMessages = messages.filter((message) => message.event === 'BURN');
+        expect(burnMessages).toHaveLength(1);
+        expect(burnMessages[0]?.id).toBe(id);
+        // One FAILURE_KEY_PASSWORD notification per mismatch that reached the
+        // decision path and was rejected (including the terminal attempt).
+        expect(messages.filter((message) => message.event === 'FAILURE_KEY_PASSWORD')).toHaveLength(
+          rejectedWith400,
+        );
+
+        expect(await redis.exists(getVaultKey(id))).toBe(0);
+        expect(await redis.get(getFailureCountKey(id))).toBeNull();
+        const afterBurn = await admin.request({
+          method: 'GET',
+          path: `/vault/${id}?h=abc123`,
+        });
+        expect(afterBurn.statusCode).toBe(404);
+      } finally {
+        await Promise.all(clients.map((client) => client.close()));
+        await admin.close();
+        await app.shutdown();
+      }
+    }, 20_000);
+
+    it('does not count a mismatch when the stored digest key is not loaded', async () => {
+      // The digest names a key absent from the keyring, while the delete token
+      // is plaintext so entry parsing succeeds and execution reaches the
+      // digest-candidate guard that throws before the atomic count script.
+      const id = 'fc-unknown-digest-key';
+      await testContext.redis.set(
+        getVaultKey(id),
+        JSON.stringify({
+          c: 'c',
+          h: 'hm2:not-loaded-kid:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+          b: false,
+          fc: 2,
+          dt: 'plaintext-delete-token',
+          ttl: 60_000,
+          cd: Date.now(),
+          m,
+        }),
+        'PX',
+        60_000,
+      );
+
+      const vault = createRedisVault(
+        testContext.redis,
+        createTokenGenerator({ vaultEntryIdentifierLength: 20, vaultEntryDeleteTokenLength: 20 }),
+        createNopWebhookSender(),
+        machine.createKeyring('foobar'),
+      );
+
+      try {
+        await expect(vault.get(id, 'any-hash', '127.0.0.1')).rejects.toThrow(
+          /encryption key that is not loaded/,
+        );
+        expect(await testContext.redis.get(getFailureCountKey(id))).toBeNull();
+        expect((await storedEntry(id)).fc).toBe(2);
+      } finally {
+        await testContext.redis.del(getVaultKey(id), getFailureCountKey(id));
+      }
+    });
+
+    it('applies the same fc path to passwordless legacy entries', async () => {
+      const id = 'fc-legacy-entry';
+      await testContext.redis.set(
+        getVaultKey(id),
+        JSON.stringify({
+          c: 'legacy-secret-content',
+          h: 'legacy-raw-hash',
+          b: false,
+          fc: 2,
+          dt: 'legacy-plaintext-dt',
+          ttl: 60_000,
+          cd: Date.now(),
+          m,
+        }),
+        'PX',
+        60_000,
+      );
+
+      try {
+        // Legacy hashes are compared as raw values but take the same atomic
+        // failure-count path as keyed digests.
+        expect((await read(id, 'wrong-legacy')).statusCode).toBe(400);
+        expect(await failureCount(id)).toBe('1');
+        expect((await storedEntry(id)).fc).toBe(2);
+
+        // The legacy entry remains readable with the exact stored hash.
+        const ok = await read(id, 'legacy-raw-hash');
+        expect(ok.statusCode).toBe(200);
+        expect((await ok.body.json()) as Record<string, unknown>).toMatchObject({
+          c: 'legacy-secret-content',
+        });
+
+        // The next mismatch reaches fc and burns the legacy entry.
+        expect((await read(id, 'wrong-legacy')).statusCode).toBe(400);
+        expect(await testContext.redis.exists(getVaultKey(id))).toBe(0);
+        expect((await read(id, 'legacy-raw-hash')).statusCode).toBe(404);
+      } finally {
+        await testContext.redis.del(getVaultKey(id), getFailureCountKey(id));
+      }
+    });
+
+    it('routes the Argon2id v2 verification hash through the unified failure path', async () => {
+      // Emulate the client chain from packages/core: a `2.` prefixed key is
+      // parsed as v2 and the server only ever sees the derived Argon2id hash.
+      const rawKey = 'v2-raw-key-fc-acceptance';
+      const correctHash = await deriveVerificationHash('v2', rawKey, 'correct-password');
+      const wrongHash = await deriveVerificationHash('v2', rawKey, 'wrong-password');
+
+      const { id } = await createEntry({ fc: 3, h: correctHash, c: 'v2-secret-content' });
+
+      expect((await read(id, correctHash)).statusCode).toBe(200);
+
+      expect((await read(id, wrongHash)).statusCode).toBe(400);
+      expect(await failureCount(id)).toBe('1');
+
+      expect((await read(id, correctHash)).statusCode).toBe(200);
+
+      // Two more wrong hashes accumulate to the fc limit and burn the entry.
+      expect((await read(id, wrongHash)).statusCode).toBe(400);
+      expect((await read(id, wrongHash)).statusCode).toBe(400);
+      expect((await read(id, correctHash)).statusCode).toBe(404);
+      expect(await failureCount(id)).toBeNull();
+    }, 20_000);
   });
 });

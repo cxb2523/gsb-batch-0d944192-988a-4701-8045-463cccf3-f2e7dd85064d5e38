@@ -38,6 +38,107 @@ export const getVaultKey = (id: string) => `${VAULT_KEY_PREFIX}${id}`;
 // entries and hides whether two entries share a verification hash.
 export const vaultHashContext = (id: string) => `vault-h:${id}`;
 
+// Running count of failed hash checks for one entry. It lives in its own key
+// rather than as a mutable field of the entry document: a wrong password then
+// only runs INCR on this counter and never rewrites the entry, so it cannot
+// consume `rc` or reset the entry's remaining TTL. The counter inherits the
+// entry's remaining TTL on every increment and is deleted together with the
+// entry on every burn path, so it can neither outlive the entry nor accumulate
+// after a manual delete.
+const FAILURE_COUNT_KEY_PREFIX = `${VAULT_KEY_PREFIX}fa:`;
+export const getFailureCountKey = (id: string) => `${FAILURE_COUNT_KEY_PREFIX}${id}`;
+/** Prefix of the sidecar failure counters; rotation scans `vault:*` and must skip these. */
+export const isFailureCountKey = (key: string): boolean => key.startsWith(FAILURE_COUNT_KEY_PREFIX);
+
+// Single atomic read-and-decide script for a vault read.
+//
+// KEYS[1] = entry key (vault:<id>)
+// KEYS[2] = failure-counter key (vault:fa:<id>), only used when the entry has
+//           an `fc` limit
+// ARGV    = candidate keyed digests of the submitted hash, in the stored
+//           format (see machine.digestCandidates)
+//
+// Redis runs the whole script atomically, so concurrent requests are serialized
+// and the counter increment, the limit check and the destructive delete cannot
+// interleave: exactly one mismatch observes the count reaching `fc` and performs
+// the burn, while every later call finds the entry gone and returns nil.
+const READ_EVAL_SCRIPT = `
+  local entryKey = KEYS[1]
+  local failKey = KEYS[2]
+  local value = redis.call('get', entryKey)
+  if not value then
+    return nil
+  end
+
+  local data = cjson.decode(value)
+  local matched = false
+  for i = 1, #ARGV do
+    if data.h == ARGV[i] then
+      matched = true
+      break
+    end
+  end
+
+  if not matched then
+    -- The comparison above is scheme-agnostic: hm2/hm1 keyed digests and
+    -- legacy raw hashes all arrive here as the exact stored-format candidate.
+    -- Every mismatch therefore takes the same atomic failure-count path.
+    if data.fc ~= nil then
+      local failures = redis.call('incr', failKey)
+      local remainingTTL = redis.call('pttl', entryKey)
+      if remainingTTL > 0 then
+        redis.call('pexpire', failKey, remainingTTL)
+      end
+      local limit = tonumber(data.fc)
+      if limit ~= nil and failures >= limit then
+        redis.call('del', entryKey)
+        redis.call('del', failKey)
+        return cjson.encode({ status = "invalid_hash", burned = true, reason = "failed_attempts", failures = failures })
+      end
+      return cjson.encode({ status = "invalid_hash", failures = failures })
+    end
+    return cjson.encode({ status = "invalid_hash" })
+  end
+
+  local burned = false
+  local reason = nil
+  -- Handle read count logic
+  if data.rc ~= nil then
+    data.rc = data.rc - 1
+    if data.rc <= 0 then
+      redis.call('del', entryKey)
+      redis.call('del', failKey)
+      burned = true
+      reason = "read_count_zero"
+    else
+      -- Get the remaining TTL before updating
+      local remainingTTL = redis.call('pttl', entryKey)
+      if remainingTTL > 0 then
+        -- Update the stored value with decremented rc
+        redis.call('set', entryKey, cjson.encode(data))
+        -- Restore the remaining TTL
+        redis.call('pexpire', entryKey, remainingTTL)
+      else
+        -- If TTL has expired or is invalid, delete the key
+        redis.call('del', entryKey)
+        redis.call('del', failKey)
+        burned = true
+        reason = "ttl_expired"
+      end
+    end
+    return cjson.encode({ status = "success", burned = burned, reason = reason })
+  end
+
+  if data.b == true then
+    redis.call('del', entryKey)
+    redis.call('del', failKey)
+    burned = true
+    reason = "burned"
+  end
+
+  return cjson.encode({ status = "success", burned = burned, reason = reason })
+`;
+
 export const createRedisVault = (
   redis: Redis,
   tokenGenerator: TokenGenerator,
@@ -124,84 +225,13 @@ export const createRedisVault = (
         throw new Error('vault entry digest was made with an encryption key that is not loaded');
       }
 
-      const outcome = (await redis.eval(
-        // https://redis.io/docs/latest/develop/interact/programmability/lua-api/
-        // https://redis.io/docs/latest/develop/interact/programmability/lua-api/#cjson-library
-        `
-  local value = redis.call('get', KEYS[1])
-  if not value then
-    return nil
-  end
-
-  local data = cjson.decode(value)
-  local matched = false
-  for i = 1, #ARGV do
-    if data.h == ARGV[i] then
-      matched = true
-      break
-    end
-  end
-  if not matched then
-    -- Handle failed attempts
-    if data.fc then
-      data.fc = (data.fc or 0) - 1
-      if data.fc <= 0 then
-        redis.call('del', KEYS[1])
-        return cjson.encode({ status = "invalid_hash", burned = true, reason = "failed_attempts" })
-      else
-        -- Get the remaining TTL before updating
-        local remainingTTL = redis.call('pttl', KEYS[1])
-        if remainingTTL > 0 then
-          -- Update the stored value with incremented fa_count
-          redis.call('set', KEYS[1], cjson.encode(data))
-          -- Restore the remaining TTL
-          redis.call('pexpire', KEYS[1], remainingTTL)
-        end
-      end
-    end
-    return cjson.encode({ status = "invalid_hash" })
-  end
-
-  local burned = false
-  local reason = nil
-  -- Handle read count logic
-  if data.rc then
-    data.rc = data.rc - 1
-    if data.rc <= 0 then
-      redis.call('del', KEYS[1])
-      burned = true
-      reason = "read_count_zero"
-    else
-      -- Get the remaining TTL before updating
-      local remainingTTL = redis.call('pttl', KEYS[1])
-      if remainingTTL > 0 then
-        -- Update the stored value with decremented rc
-        redis.call('set', KEYS[1], cjson.encode(data))
-        -- Restore the remaining TTL
-        redis.call('pexpire', KEYS[1], remainingTTL)
-      else
-        -- If TTL has expired or is invalid, delete the key
-        redis.call('del', KEYS[1])
-        burned = true
-        reason = "ttl_expired"
-      end
-    end
-    return cjson.encode({ status = "success", burned = burned, reason = reason })
-  end
-
-  if data.b == true then
-    redis.call('del', KEYS[1])
-    burned = true
-    reason = "burned"
-  end
-
-  return cjson.encode({ status = "success", burned = burned, reason = reason })
-`,
-        1,
-        key,
-        ...expectedHs,
-      )) as string | null;
+      const failKey = getFailureCountKey(id);
+      const outcome = (await redis.eval(READ_EVAL_SCRIPT, 2, key, failKey, ...expectedHs)) as
+        | string
+        | null;
       if (!outcome) {
+        // The entry was deleted while this request was in flight (by the
+        // fc burn, an rc burn, TTL expiry, or a concurrent destructive read).
         return undefined;
       }
 
@@ -209,6 +239,7 @@ export const createRedisVault = (
         status: 'invalid_hash' | 'success';
         burned?: boolean;
         reason?: 'read_count_zero' | 'burned' | 'ttl_expired' | 'failed_attempts';
+        failures?: number;
       };
       if (redisOutcome.status === 'invalid_hash') {
         const ts = Date.now();
@@ -283,9 +314,11 @@ export const createRedisVault = (
         return false;
       }
 
-      const delResult = await redis.del(key);
+      // Remove the entry and its failure counter together so a manually
+      // deleted entry leaves no counter key behind.
+      const deleted = await redis.del(key, getFailureCountKey(id));
 
-      return delResult === 1;
+      return deleted > 0;
     },
     async exists(id) {
       const key = getVaultKey(id);

@@ -1,6 +1,6 @@
 import type { Redis } from 'ioredis';
 import { machine } from '@crypt.fyi/core';
-import { VAULT_KEY_PREFIX } from './redis.js';
+import { VAULT_KEY_PREFIX, isFailureCountKey } from './redis.js';
 
 // Re-encrypts vault metadata with the keyring's primary key and reports how
 // long the previous keys are still needed.
@@ -28,8 +28,10 @@ const ENCRYPTED_FIELDS: readonly EncryptedField[] = [
 ];
 
 // Writes the new value only if the entry is unchanged since it was read, and
-// keeps its remaining TTL. A concurrent read can decrement rc/fc or burn the
-// entry; the CAS makes sure rotation never undoes that.
+// keeps its remaining TTL. A concurrent read can decrement rc or burn the
+// entry; the CAS makes sure rotation never undoes that. Failed hash checks no
+// longer rewrite the entry (they increment the vault:fa: sidecar counter), so
+// they cannot conflict with this write.
 const COMPARE_AND_SET = `
 local current = redis.call('get', KEYS[1])
 if current ~= ARGV[1] then
@@ -195,6 +197,12 @@ export const rotateVaultKeys = async ({
     );
     cursor = next;
     for (const key of keys) {
+      // Failure counters (`vault:fa:<id>`) are integer sidecar keys, not entry
+      // documents. They share the `vault:*` scan pattern but must not be
+      // parsed or counted as entries by the rotation report.
+      if (isFailureCountKey(key)) {
+        continue;
+      }
       if (seen.has(key)) {
         continue;
       }
