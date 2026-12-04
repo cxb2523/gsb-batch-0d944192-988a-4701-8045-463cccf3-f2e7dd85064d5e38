@@ -260,6 +260,66 @@ def test_concurrent_writers_lose_nothing(tmp_path):
     assert all(final.contains(f"worker-{n}-secret-{i:03d}") for n in range(4) for i in range(30))
 
 
+def test_concurrent_threads_keep_every_shape(tmp_path):
+    import threading
+    from keyfence.shapes import shape_of
+    path = tmp_path / "vault.json"
+    errors = []
+
+    def value(n, i):
+        return f"thread-{n} " + "mid " * (n + 1) + f"value-{i:03d}"
+
+    def worker(n):
+        try:
+            v = Vault(path=path)
+            for i in range(15):
+                v.add(value(n, i))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    final = Vault(path=path)
+    expected = {shape_of(value(n, i)) for n in range(4) for i in range(15)}
+    assert final.count() == 60
+    assert set(final.shapes) == expected
+    assert stored(path)["shapes"] == sorted(map(list, expected))
+
+
+def test_concurrent_processes_lose_neither_hashes_nor_shapes(tmp_path):
+    from keyfence.shapes import shape_of
+    path = tmp_path / "vault.json"
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = (
+        "import sys;"
+        "from keyfence.vault import Vault;"
+        "v = Vault(path=sys.argv[1]);"
+        "n = int(sys.argv[2]);"
+        "[v.add(f'proc-{n} ' + 'mid ' * n + f'value-{i:03d}') for i in range(15)]"
+    )
+    env = dict(os.environ, PYTHONPATH=repo + os.pathsep + os.environ.get("PYTHONPATH", ""))
+
+    def value(n, i):
+        return f"proc-{n} " + "mid " * n + f"value-{i:03d}"
+
+    procs = [subprocess.Popen([sys.executable, "-c", script, str(path), str(n)], env=env)
+             for n in range(1, 5)]
+    for proc in procs:
+        assert proc.wait() == 0
+    final = Vault(path=path)
+    expected_shapes = {shape_of(value(n, i)) for n in range(1, 5) for i in range(15)}
+    assert final.count() == 60
+    assert all(final.contains(value(n, i)) for n in range(1, 5) for i in range(15))
+    assert set(final.shapes) == expected_shapes
+    data = stored(path)
+    assert len(data["hashes"]) == 60
+    assert data["shapes"] == sorted(map(list, expected_shapes))
+
+
 def test_contended_lock_warns_then_proceeds(tmp_path, capsys, monkeypatch):
     import threading
     from keyfence import vault as vault_module
@@ -361,7 +421,7 @@ def test_vault_still_gets_its_mode_on_a_python_without_fchmod(tmp_path, monkeypa
 def test_fchmod_failure_is_ignored(tmp_path, monkeypatch):
     def boom(*_args, **_kwargs):
         raise OSError("no fchmod")
-    monkeypatch.setattr("keyfence.vault.os.fchmod", boom)
+    monkeypatch.setattr("keyfence.vault.os.fchmod", boom, raising=False)
     v = Vault(path=tmp_path / "vault.json")
     assert v.add("persisted-secret-value")
 
